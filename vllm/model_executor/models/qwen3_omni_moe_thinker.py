@@ -1719,6 +1719,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                     torch.zeros(
                         vllm_config.scheduler_config.max_num_batched_tokens,
                         thinker_config.text_config.hidden_size,
+                        device="cuda",
                     )
                     for _ in range(self.deepstack_num_level)
                 ]
