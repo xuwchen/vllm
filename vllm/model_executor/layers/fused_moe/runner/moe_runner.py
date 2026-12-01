@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.parallel import ExpertPlacementStrategy
 from vllm.distributed import (
@@ -323,6 +324,37 @@ class MoERunner(MoERunnerInterface):
         self.routed_experts._set_moe_config(new_moe_config)
         if self._shared_experts is not None:
             self._shared_experts._set_moe_config(new_moe_config)
+
+    def _gate_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Router logits = hidden_states @ gate.weight.T.
+
+        For 2..7 rows cuBLAS picks a slow BF16 GEMM kernel on some GPUs
+        (RTX PRO 5000 Blackwell: ~9-13 us per call, vs ~2 us for 1 row and
+        ~3 us for >= 8 rows). A batched matrix-vector product avoids it.
+        This runs inside the moe_forward custom op with concrete shapes, so
+        branching on the row count is safe (each CUDA graph size records
+        its own kernel).
+        """
+        gate = self.gate
+        assert gate is not None
+        num_rows = hidden_states.shape[0]
+        weight = getattr(gate, "weight", None)
+        if (
+            1 < num_rows <= envs.VLLM_MOE_GATE_BMM_MAX_ROWS
+            and hidden_states.dim() == 2
+            and isinstance(weight, torch.Tensor)
+            and weight.dim() == 2
+            and weight.dtype == hidden_states.dtype
+            and getattr(gate, "bias", None) is None
+            and type(getattr(gate, "quant_method", None)).__name__
+            == "UnquantizedLinearMethod"
+        ):
+            return torch.bmm(
+                weight.unsqueeze(0).expand(num_rows, -1, -1),
+                hidden_states.unsqueeze(-1),
+            ).squeeze(-1)
+        router_logits, _ = gate(hidden_states)
+        return router_logits
 
     def _maybe_fuse_gate_weights(self):
         """Fuse router and shared expert gate weights on first call.
@@ -809,7 +841,7 @@ class MoERunner(MoERunnerInterface):
                 self._maybe_fuse_gate_weights()
                 router_logits = F.linear(hidden_states, self._combined_gate_weight)
             else:
-                router_logits, _ = self.gate(hidden_states)
+                router_logits = self._gate_logits(hidden_states)
 
         with self._sequence_parallel_context():
             # TODO(bnell): parts of the dispatch/combine steps will go away once
