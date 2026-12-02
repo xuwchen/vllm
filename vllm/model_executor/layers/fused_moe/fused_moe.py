@@ -289,7 +289,10 @@ def fused_moe_kernel_gptq_awq(
     tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
-@triton.jit
+# EM and num_valid_tokens change with every batch. Triton would otherwise
+# specialize on whether they are divisible by 16 and JIT-compile a second
+# variant the first time an eager step has an odd number of tokens.
+@triton.jit(do_not_specialize=["EM", "num_valid_tokens"])
 def fused_moe_kernel(
     # Pointers to matrices
     a_ptr,

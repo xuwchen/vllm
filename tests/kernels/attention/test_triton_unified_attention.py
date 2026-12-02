@@ -8,7 +8,10 @@ import torch
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+from vllm.v1.attention.ops.triton_unified_attention import (
+    kernel_unified_attention,
+    unified_attention,
+)
 from vllm.v1.kv_cache_interface import KVQuantMode
 
 DEVICE_TYPE = current_platform.device_type
@@ -643,3 +646,42 @@ def test_triton_unified_attn_use_td_tile_clamp(
         soft_cap=None,
         seq_threshold_3D=0,
     )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton GPU kernel")
+def test_prefill_compiles_once_across_num_seqs() -> None:
+    """A lone prefill reuses the kernel compiled for batched prefills, so the
+    first single-request step after warmup does not JIT a new variant."""
+    kernel_cache = kernel_unified_attention.device_caches[
+        torch.accelerator.current_device_index()
+    ][0]
+    kernel_cache.clear()
+    query_len = 16
+    # Triton's ==1, %16 and other integer classes.
+    for num_seqs in (1, 2, 16):
+        query = torch.randn(
+            (num_seqs * query_len, 8, 128), dtype=torch.bfloat16, device=DEVICE_TYPE
+        )
+        cache = torch.randn(
+            (num_seqs, 128, 1, 128), dtype=torch.bfloat16, device=DEVICE_TYPE
+        )
+        unified_attention(
+            query,
+            cache,
+            cache,
+            torch.empty_like(query),
+            torch.arange(num_seqs + 1, dtype=torch.int32, device=DEVICE_TYPE)
+            * query_len,
+            query_len,
+            torch.full((num_seqs,), 128, dtype=torch.int32, device=DEVICE_TYPE),
+            128,
+            128**-0.5,
+            True,
+            (-1, -1),
+            torch.arange(num_seqs, dtype=torch.int32, device=DEVICE_TYPE)[:, None],
+            0.0,
+            None,
+            None,
+            None,
+        )
+    assert len(kernel_cache) == 1
