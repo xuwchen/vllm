@@ -4,9 +4,17 @@
 from unittest.mock import Mock
 
 import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from transformers import PretrainedConfig
+from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
+    Qwen3OmniMoeAudioEncoderConfig,
+)
 
 from vllm.multimodal.processing import InputProcessingContext
+from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 
 # Helper function to print input IDs with coalesced audio/video tokens.
@@ -216,6 +224,54 @@ def test_qwen3_omni_get_updates_use_audio_in_video(
     assert len(updates) == expected_total, (
         f"Expected {expected_total} total tokens, got {len(updates)}"
     )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Requires a GPU")
+def test_qwen3_omni_audio_conv_frontend_matches_nchw_reference(
+    default_vllm_config, dist_init
+):
+    """The channels_last conv frontend computes the same tokens as plain NCHW."""
+    from vllm.model_executor.models.qwen3_omni_moe_thinker import (
+        Qwen3OmniMoeAudioEncoder,
+    )
+
+    config = Qwen3OmniMoeAudioEncoderConfig(
+        d_model=64,
+        encoder_layers=1,
+        encoder_attention_heads=4,
+        encoder_ffn_dim=128,
+        downsample_hidden_size=40,
+        output_dim=48,
+        n_window=50,
+    )
+    torch.manual_seed(0)
+    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+        encoder = Qwen3OmniMoeAudioEncoder(config)
+    for param in encoder.parameters():
+        nn.init.normal_(param, std=0.2)
+    feature_lens = torch.tensor([250, 130])
+    chunk_lens = [100, 100, 50, 100, 30]
+    features = torch.randn(
+        config.num_mel_bins, int(feature_lens.sum()), device="cuda"
+    ).to(torch.bfloat16)
+    tokens = []
+    encoder.layers[0].register_forward_pre_hook(lambda _, args: tokens.append(args[0]))
+
+    with torch.no_grad():
+        encoder(features, feature_lens, torch.tensor([33, 17]))
+
+        x = nn.utils.rnn.pad_sequence(features.T.split(chunk_lens), batch_first=True)
+        x = x.transpose(1, 2).unsqueeze(1).contiguous()
+        for conv in (encoder.conv2d1, encoder.conv2d2, encoder.conv2d3):
+            weight = conv.weight.contiguous()
+            x = F.gelu(F.conv2d(x, weight, conv.bias, conv.stride, conv.padding))
+        b, c, f, t = x.shape
+        x = encoder.conv_out(x.permute(0, 3, 1, 2).reshape(b, t, c * f))
+        x = x + encoder.positional_embedding(t).to(x.dtype)
+        valid = torch.arange(t) < (torch.tensor(chunk_lens) + 7)[:, None] // 8
+        expected = x[valid.cuda()]
+
+    torch.testing.assert_close(tokens[0], expected)
 
 
 if __name__ == "__main__":
