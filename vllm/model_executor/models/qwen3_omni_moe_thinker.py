@@ -67,7 +67,11 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen2_audio import Qwen2AudioProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItems
+from vllm.multimodal.inputs import (
+    MultiModalFeatureSpec,
+    MultiModalFieldConfig,
+    MultiModalKwargsItems,
+)
 from vllm.multimodal.parse import AudioProcessorItems, MultiModalDataItems
 from vllm.multimodal.processing.processor import (
     MultiModalPromptUpdates,
@@ -426,13 +430,22 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         feature_lens: torch.Tensor,
         aftercnn_lens: torch.Tensor,
     ):
+        # The lengths only drive bookkeeping (chunking, masks, splits). Do it
+        # on the CPU: reading a GPU tensor back (.item(), .tolist(), boolean
+        # indexing) blocks until all queued GPU work has finished, which
+        # stalls the step that is still running and leaves the GPU idle while
+        # the encoder is launched. The processor keeps the lengths on the CPU,
+        # so .cpu() is a no-op in the serving path.
+        feature_lens = feature_lens.cpu()
+        aftercnn_lens = aftercnn_lens.cpu()
+        device = input_features.device
+
         # Compute chunk information
         chunk_num = torch.ceil(feature_lens / (self.n_window * 2)).long()
 
         chunk_lengths = torch.tensor(
             [self.n_window * 2] * chunk_num.sum(),
             dtype=torch.long,
-            device=feature_lens.device,
         )
         tail_chunk_index = F.pad(chunk_num, (1, 0), value=-1).cumsum(0)[1:]
         chunk_lengths[tail_chunk_index] = feature_lens % (self.n_window * 2)
@@ -448,7 +461,7 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         feature_lens_after_cnn = self._get_cnn_output_lengths(chunk_lengths)
         # Vectorized mask creation: avoid creating many small tensors
         max_len_after_cnn = feature_lens_after_cnn.max().item()
-        indices = torch.arange(max_len_after_cnn, device=padded_feature.device)
+        indices = torch.arange(max_len_after_cnn)
         padded_mask_after_cnn = indices.unsqueeze(0) < feature_lens_after_cnn.unsqueeze(
             1
         )
@@ -486,8 +499,15 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         )
         padded_embed = padded_embed + positional_embedding
 
-        # Extract valid hidden states and compute cu_seqlens
-        hidden_states = padded_embed[padded_mask_after_cnn]
+        # Extract valid hidden states and compute cu_seqlens. Selecting by
+        # index gives the same rows as padded_embed[padded_mask_after_cnn]
+        # without the implicit nonzero() on the GPU.
+        valid_indices = padded_mask_after_cnn.flatten().nonzero().squeeze(1)
+        if device.type == "cuda":
+            valid_indices = valid_indices.pin_memory()
+        hidden_states = padded_embed.reshape(-1, padded_embed.shape[-1]).index_select(
+            0, valid_indices.to(device, non_blocking=True)
+        )
 
         # Compute cumulative sequence lengths for chunked attention
         cu_chunk_lens = [0]
@@ -501,11 +521,15 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
             cu_chunk_lens.extend([window_aftercnn] * num_full_chunks)
             if remainder:
                 cu_chunk_lens.append(remainder)
+        # The attention wrapper calls max_seqlen.item() in every layer, so
+        # max_seqlen stays on the CPU.
+        cu_seqlens_cpu = torch.tensor(cu_chunk_lens, dtype=torch.int32).cumsum(
+            -1, dtype=torch.int32
+        )
+        max_seqlen = self.compute_attn_mask_seqlen(cu_seqlens_cpu)
         cu_seqlens = async_tensor_h2d(
-            cu_chunk_lens, dtype=torch.int32, device=aftercnn_lens.device
-        ).cumsum(-1, dtype=torch.int32)
-
-        max_seqlen = self.compute_attn_mask_seqlen(cu_seqlens)
+            cu_seqlens_cpu.tolist(), dtype=torch.int32, device=device
+        )
 
         # Apply transformer layers
         for encoder_layer in self.layers:
@@ -1221,6 +1245,19 @@ Qwen3OmniMoeThinkerDummyInputsBuilder = Qwen2_5OmniThinkerDummyInputsBuilder
 class Qwen3OmniMoeThinkerMultiModalProcessor(
     Qwen2_5OmniThinkerMultiModalProcessor,
 ):
+    def _get_mm_fields_config(
+        self,
+        hf_inputs: BatchFeature,
+        hf_processor_mm_kwargs: Mapping[str, object],
+    ) -> Mapping[str, MultiModalFieldConfig]:
+        fields = dict(super()._get_mm_fields_config(hf_inputs, hf_processor_mm_kwargs))
+        # The audio tower uses the lengths for bookkeeping only; see
+        # Qwen3OmniMoeAudioEncoder.forward.
+        fields["audio_feature_lengths"] = MultiModalFieldConfig.batched(
+            "audio", keep_on_cpu=True
+        )
+        return fields
+
     def _call_hf_processor(
         self,
         prompt: str,
@@ -1868,22 +1905,28 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         # both the deepstack path and the final embedding merge.
         video_token_id = self.config.video_token_id
         audio_token_id = self.config.audio_token_id
-        input_ids_cpu = input_ids.cpu()
-        is_video = is_multimodal & (input_ids_cpu == video_token_id)
-        is_audio = is_multimodal & (input_ids_cpu == audio_token_id)
-        num_video = is_video.sum().item()
-        num_audio = is_audio.sum().item()
-
-        is_interleaved = check_interleaved_audio_video(
-            is_video, is_audio, num_video, num_audio
-        )
-
-        deepstack_input_embeds = None
-        # split the feat dim to obtain multi-scale visual feature
         has_vision_embeddings = [
             embeddings.shape[-1] != self.config.text_config.hidden_size
             for embeddings in multimodal_embeddings
         ]
+        if any(has_vision_embeddings):
+            input_ids_cpu = input_ids.cpu()
+            is_video = is_multimodal & (input_ids_cpu == video_token_id)
+            is_audio = is_multimodal & (input_ids_cpu == audio_token_id)
+            num_video = is_video.sum().item()
+            num_audio = is_audio.sum().item()
+
+            is_interleaved = check_interleaved_audio_video(
+                is_video, is_audio, num_video, num_audio
+            )
+        else:
+            # Nothing to interleave without vision embeddings in this step.
+            # Skipping the check avoids input_ids.cpu(), a GPU sync that
+            # waits for the audio encoder to finish.
+            is_interleaved = False
+
+        deepstack_input_embeds = None
+        # split the feat dim to obtain multi-scale visual feature
         if self.visual.deepstack_visual_indexes is not None and any(
             has_vision_embeddings
         ):
