@@ -51,6 +51,12 @@ def kernel_warmup(worker: "Worker"):
         ),
     )
 
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    for module in worker.get_model().modules():
+        if isinstance(module, MoERunner):
+            module.warmup_router_gemv()
+
     # Run next so input-prep kernels JIT against pristine runner state.
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)

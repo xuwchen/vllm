@@ -177,6 +177,7 @@ if TYPE_CHECKING:
     VLLM_TPU_USING_PATHWAYS: bool = False
     VLLM_USE_DEEP_GEMM: bool = True
     VLLM_MOE_USE_DEEP_GEMM: bool = True
+    VLLM_MOE_ROUTER_GEMV_MAX_TOKENS: int = 0
     VLLM_USE_DEEP_GEMM_E8M0: bool = True
     VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES: bool = True
     VLLM_DEEP_GEMM_WARMUP: Literal[
@@ -1435,6 +1436,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Allow use of DeepGemm specifically for MoE fused ops (overrides only MoE).
     "VLLM_MOE_USE_DEEP_GEMM": lambda: bool(
         int(os.getenv("VLLM_MOE_USE_DEEP_GEMM", "1"))
+    ),
+    # Compute unquantized bf16/fp16 MoE router gate logits with a Triton gemv
+    # instead of cuBLAS when num_tokens <= this value. 0 disables it.
+    "VLLM_MOE_ROUTER_GEMV_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_MOE_ROUTER_GEMV_MAX_TOKENS", "0")
     ),
     # Whether to use E8M0 scaling when DeepGEMM is used on Blackwell GPUs.
     "VLLM_USE_DEEP_GEMM_E8M0": lambda: bool(

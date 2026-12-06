@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.parallel import ExpertPlacementStrategy
 from vllm.distributed import (
@@ -37,6 +38,10 @@ from vllm.model_executor.layers.fused_moe.routed_experts import (
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
     FusedMoERouter,
 )
+from vllm.model_executor.layers.fused_moe.router.router_gate_gemv import (
+    router_gate_gemv,
+    router_gate_gemv_supported,
+)
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
     ZeroExpertRouter,
 )
@@ -47,6 +52,7 @@ from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
     SharedExpertsOrder,
 )
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     _USE_LAYERNAME,
@@ -273,6 +279,15 @@ class MoERunner(MoERunnerInterface):
         # in a single launch.
         self._fse_fuse_gate = gate is not None and shared_expert_gate is not None
         self._combined_gate_weight: torch.Tensor | None = None
+        self._router_gemv_max_tokens = (
+            envs.VLLM_MOE_ROUTER_GEMV_MAX_TOKENS
+            if current_platform.is_cuda()
+            and type(gate) is ReplicatedLinear
+            and gate.bias is None
+            and not self._fse_fuse_gate
+            and router_gate_gemv_supported(gate.weight)
+            else 0
+        )
 
         self._shared_experts: SharedExperts | None = None
         if shared_experts is not None:
@@ -312,6 +327,13 @@ class MoERunner(MoERunnerInterface):
     @property
     def is_internal_router(self) -> bool:
         return self.gate is not None
+
+    def warmup_router_gemv(self) -> None:
+        """JIT the router gemv before CUDA graph capture."""
+        if self._router_gemv_max_tokens > 0:
+            assert self.gate is not None
+            weight = self.gate.weight
+            router_gate_gemv(weight.new_zeros(1, weight.shape[1]), weight)
 
     # TODO(bnell): Temporary hack. Get rid of this.
     def _replace_quant_method(self, quant_method: FusedMoEMethodBase):
@@ -808,6 +830,8 @@ class MoERunner(MoERunnerInterface):
             if self._fse_fuse_gate:
                 self._maybe_fuse_gate_weights()
                 router_logits = F.linear(hidden_states, self._combined_gate_weight)
+            elif 0 < hidden_states.shape[0] <= self._router_gemv_max_tokens:
+                router_logits = router_gate_gemv(hidden_states, self.gate.weight)
             else:
                 router_logits, _ = self.gate(hidden_states)
 
