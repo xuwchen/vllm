@@ -882,6 +882,24 @@ def unified_attention(
         launch_num_warps = 8
         launch_num_stages = 2
 
+    # SM120, head_size 128, 8-16 query heads per KV head: batches with prefill
+    # tokens run 128-row Q tiles (8-16 tokens) once that grid has at least 5/4
+    # programs per SM. On RTX PRO 5000 this is 1.4-2.3x faster from 144 programs
+    # up; smaller grids, 2-8 token queries (speculative verification) and fewer
+    # query heads per KV head (more tokens per tile) ran up to 2.4x slower.
+    if (
+        head_size == 128
+        and max_seqlen_q > 8
+        and 8 <= num_queries_per_kv <= 16
+        and not is_batch_invariant
+        and current_platform.is_device_capability_family(120)
+    ):
+        large_block_q = 128 // num_queries_per_kv
+        programs = (q.shape[0] // large_block_q + num_seqs) * num_kv_heads
+        if 4 * programs >= 5 * current_platform.num_compute_units():
+            BLOCK_M = 128
+            BLOCK_Q = large_block_q
+
     # Ideally we would launch with kernel with:
     # \sum_i[ceil(query_len[i] / BLOCK_Q)] blocks.
     # However, it is slow to realize the query_lens on cpu.
@@ -976,6 +994,23 @@ def unified_attention(
         or num_seqs > seq_threshold_3D
         or is_batch_invariant
     )
+
+    # SM120, head_size 128, bf16 KV, single-token decode: 32-token KV tiles halve
+    # the tile loop of each split-KV program, and 8 segments (the first half of
+    # the 16-segment scratch) take over once the 16-segment grid passes 4
+    # programs per SM. On RTX PRO 5000, 2-32 requests at 300-8k context run
+    # 3-29% faster when they share a cached prefix, within 6% when they do not.
+    if (
+        use_3d
+        and not use_td
+        and head_size == 128
+        and k.element_size() == 2
+        and num_par_softmax_segments == 16
+        and current_platform.is_device_capability_family(120)
+    ):
+        TILE_SIZE_DECODE = 32
+        if 4 * num_seqs * num_kv_heads > current_platform.num_compute_units():
+            num_par_softmax_segments = 8
 
     # The kernel signature is the same for 2D and 3D — only the launch
     # grid + a handful of constexpr toggles differ.  Per-token-head scale

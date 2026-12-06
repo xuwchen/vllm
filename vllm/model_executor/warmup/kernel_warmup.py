@@ -87,37 +87,48 @@ def kernel_warmup(worker: "Worker"):
     elif has_flashinfer() and current_platform.has_device_capability(90):
         flashinfer_autotune(worker.model_runner)
 
-    # FlashInfer attention warmup
-    # Only warmup if the model has FlashInfer attention groups
+    # FlashInfer and TRITON_ATTN attention warmup
+    # Only warmup if the model has only such attention groups
     # and is not a pooling model
-    def _is_flashinfer_backend(backend):
+    def _backend_name(backend):
         try:
-            return backend.get_name() == "FLASHINFER"
+            return backend.get_name()
         except NotImplementedError:
-            return False
+            return None
 
-    if (
-        not worker.model_runner.is_pooling_model
-        and worker.model_runner.attn_groups
-        # NOTE: This should be `any` instead of `all` but other hybrid attention
-        # backends don't support this dummy run. Once we remove
-        # `build_for_cudagraph_capture`, we can change it to `any`.
-        and all(
-            _is_flashinfer_backend(group.backend)
-            for groups in worker.model_runner.attn_groups
-            for group in groups
-        )
+    backend_names = {
+        _backend_name(group.backend)
+        for groups in worker.model_runner.attn_groups or []
+        for group in groups
+    }
+    # NOTE: This should be `any` instead of a single backend but other hybrid
+    # attention backends don't support this dummy run. Once we remove
+    # `build_for_cudagraph_capture`, we can change it to `any`.
+    if not worker.model_runner.is_pooling_model and backend_names in (
+        {"FLASHINFER"},
+        {"TRITON_ATTN"},
     ):
-        logger.info("Warming up FlashInfer attention.")
+        logger.info("Warming up %s attention.", *backend_names)
         # Warmup with mixed batch containing both prefill and decode tokens
-        # This is to warm up both prefill and decode attention kernels
-        worker.model_runner._dummy_run(
-            num_tokens=16,
-            skip_eplb=True,
-            is_profile=True,
-            force_attention=True,
-            create_mixed_batch=True,
-        )
+        # This is to warm up both prefill and decode attention kernels.
+        warmup_sizes = [16]
+        if backend_names == {"TRITON_ATTN"}:
+            # TRITON_ATTN picks its prefill launch by batch size, so it also
+            # warms up on the largest step.
+            warmup_sizes.append(
+                min(
+                    worker.scheduler_config.max_num_batched_tokens,
+                    worker.model_config.max_model_len,
+                )
+            )
+        for num_tokens in warmup_sizes:
+            worker.model_runner._dummy_run(
+                num_tokens=num_tokens,
+                skip_eplb=True,
+                is_profile=True,
+                force_attention=True,
+                create_mixed_batch=True,
+            )
 
 
 # TODO: remove once FlashInfer upstream fixes the persistent file cache

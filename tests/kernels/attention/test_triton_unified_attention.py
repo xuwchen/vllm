@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -8,10 +9,8 @@ import torch
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.ops.triton_unified_attention import (
-    kernel_unified_attention,
-    unified_attention,
-)
+from vllm.v1.attention.ops import triton_unified_attention as attention
+from vllm.v1.attention.ops.triton_unified_attention import unified_attention
 from vllm.v1.kv_cache_interface import KVQuantMode
 
 DEVICE_TYPE = current_platform.device_type
@@ -652,7 +651,7 @@ def test_triton_unified_attn_use_td_tile_clamp(
 def test_prefill_compiles_once_across_num_seqs() -> None:
     """A lone prefill reuses the kernel compiled for batched prefills, so the
     first single-request step after warmup does not JIT a new variant."""
-    kernel_cache = kernel_unified_attention.device_caches[
+    kernel_cache = attention.kernel_unified_attention.device_caches[
         torch.accelerator.current_device_index()
     ][0]
     kernel_cache.clear()
@@ -684,4 +683,185 @@ def test_prefill_compiles_once_across_num_seqs() -> None:
             None,
             None,
         )
+    assert len(kernel_cache) == 1
+
+
+def _spy_attention_launches(monkeypatch):
+    original = attention.kernel_unified_attention
+    launches = []
+
+    def launch(grid):
+        kernel = original[grid]
+
+        def run(**kwargs):
+            launches.append(kwargs)
+            return kernel(**kwargs)
+
+        return run
+
+    spy = MagicMock()
+    spy.__getitem__.side_effect = launch
+    monkeypatch.setattr(attention, "kernel_unified_attention", spy)
+    return launches
+
+
+def _run_prefill_batch(query, cache, block_table, query_lens, kv_lens, window=None):
+    output = torch.empty_like(query)
+    unified_attention(
+        query,
+        cache,
+        cache,
+        output,
+        torch.tensor([0, *query_lens], device=DEVICE_TYPE).cumsum(0, dtype=torch.int32),
+        max(query_lens),
+        torch.tensor(kv_lens, dtype=torch.int32, device=DEVICE_TYPE),
+        max(kv_lens),
+        query.shape[2] ** -0.5,
+        True,
+        (-1, -1) if window is None else (window - 1, 0),
+        block_table,
+        0.0,
+        None,
+        None,
+        None,
+    )
+    return output
+
+
+@pytest.mark.parametrize(
+    "query_len,num_seqs,expected",
+    [(1, 6, (16, 32)), (1, 7, (8, 32))],
+)
+@pytest.mark.parametrize("sliding_window", [None, 256])
+@torch.inference_mode()
+def test_sm120_decode_split_kv_launch(
+    monkeypatch, query_len, num_seqs, expected, sliding_window
+) -> None:
+    """SM120 single-token decode runs 32-token KV tiles, with 8 segments once
+    the 16-segment grid passes 4 programs per SM (110 SMs, 4 KV heads: 7
+    requests)."""
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda family: family == 120
+    )
+    monkeypatch.setattr(current_platform, "num_compute_units", lambda: 110)
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    query_lens = [query_len] * num_seqs
+    kv_lens = [37 + 113 * i for i in range(num_seqs)]
+    query = torch.randn(sum(query_lens), 32, 128, dtype=torch.bfloat16)
+    cache = torch.randn(1024, 16, 4, 128, dtype=torch.bfloat16)
+    block_table = torch.randint(0, 1024, (num_seqs, 48), dtype=torch.int32)
+    output = torch.empty_like(query)
+    launches = _spy_attention_launches(monkeypatch)
+    unified_attention(
+        query,
+        cache,
+        cache,
+        output,
+        torch.tensor([0, *query_lens]).cumsum(0, dtype=torch.int32),
+        query_len,
+        torch.tensor(kv_lens, dtype=torch.int32),
+        max(kv_lens),
+        128**-0.5,
+        True,
+        (-1, -1) if sliding_window is None else (sliding_window - 1, 0),
+        block_table,
+        0.0,
+        None,
+        None,
+        None,
+        seq_threshold_3D=32,
+        num_par_softmax_segments=16,
+        softmax_segm_output=torch.empty((64, 32, 16, 128), dtype=torch.float32),
+        softmax_segm_max=torch.empty((64, 32, 16), dtype=torch.float32),
+        softmax_segm_expsum=torch.empty((64, 32, 16), dtype=torch.float32),
+    )
+
+    launch = launches[0]
+    assert (launch["NUM_SEGMENTS_PER_SEQ"], launch["TILE_SIZE"]) == expected
+    ref_output = ref_paged_attn(
+        query.clone(),
+        cache,
+        cache,
+        query_lens,
+        kv_lens,
+        block_table,
+        128**-0.5,
+        sliding_window=sliding_window,
+    )
+    torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+SM120_ONLY = pytest.mark.skipif(
+    not current_platform.is_device_capability_family(120),
+    reason="128-row prefill tiles are selected on SM120",
+)
+
+
+@SM120_ONLY
+@pytest.mark.parametrize("num_heads", [(32, 4), (64, 4)])
+@pytest.mark.parametrize("sliding_window", [None, 256])
+@torch.inference_mode()
+def test_large_prefill_tile_matches_default_tile(
+    monkeypatch, num_heads, sliding_window
+) -> None:
+    """A mixed step (prefills after a cached prefix plus decode rows) with
+    enough programs runs 128-row Q tiles. They only regroup the rows of the
+    per-row online softmax, so the output stays within one bf16 ulp of the
+    default 16-row launch."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    query_lens = [105] * 8 + [1] * 8
+    kv_lens = [585] * 8 + [600] * 8
+    query = torch.randn(
+        sum(query_lens), num_heads[0], 128, dtype=torch.bfloat16, device=DEVICE_TYPE
+    )
+    cache = torch.randn(
+        1024, 16, num_heads[1], 128, dtype=torch.bfloat16, device=DEVICE_TYPE
+    )
+    block_table = torch.randint(
+        0, 1024, (len(query_lens), 48), dtype=torch.int32, device=DEVICE_TYPE
+    )
+    args = (query, cache, block_table, query_lens, kv_lens, sliding_window)
+    launches = _spy_attention_launches(monkeypatch)
+    output = _run_prefill_batch(*args)
+    monkeypatch.setattr(attention, "is_batch_invariant", True)
+    default_output = _run_prefill_batch(*args)
+
+    assert [launch["BLOCK_M"] for launch in launches] == [128, 16]
+    torch.testing.assert_close(output, default_output, atol=0, rtol=2**-7)
+    ref_output = ref_paged_attn(
+        query.clone(),
+        cache,
+        cache,
+        query_lens,
+        kv_lens,
+        block_table,
+        128**-0.5,
+        sliding_window=sliding_window,
+    )
+    torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+@SM120_ONLY
+def test_large_prefill_tile_compiles_once_across_batches() -> None:
+    """The full-size mixed warmup step compiles the 128-row variant that
+    smaller mixed and prefill steps reuse, so serving does not JIT it."""
+    kernel_cache = attention.kernel_unified_attention.device_caches[
+        torch.accelerator.current_device_index()
+    ][0]
+    kernel_cache.clear()
+    cache = torch.randn(4096, 16, 4, 128, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    for query_lens, kv_lens in (
+        ([8191, 1], [8191, 600]),
+        ([105] * 8 + [1] * 8, [585] * 8 + [600] * 8),
+        ([1024], [3000]),
+    ):
+        query = torch.randn(
+            sum(query_lens), 32, 128, dtype=torch.bfloat16, device=DEVICE_TYPE
+        )
+        block_table = torch.randint(
+            0, 4096, (len(query_lens), 528), dtype=torch.int32, device=DEVICE_TYPE
+        )
+        _run_prefill_batch(query, cache, block_table, query_lens, kv_lens)
     assert len(kernel_cache) == 1
