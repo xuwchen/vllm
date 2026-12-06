@@ -288,6 +288,58 @@ def test_moe_align_block_size_with_expert_map(
     )
 
 
+@pytest.mark.parametrize("m", [1, 7, 64, 65])
+@pytest.mark.parametrize("num_experts", [128, 256])
+@pytest.mark.parametrize("block_size", [16, 32])
+@pytest.mark.parametrize("use_expert_map", [False, True])
+def test_moe_align_block_size_small_batch_exact(
+    m: int, num_experts: int, block_size: int, use_expert_map: bool
+):
+    """Up to 512 slots with more than 64 experts a single-CTA kernel keeps
+    tokens ascending within each expert, so it matches the stable-sort
+    reference exactly; above that only the expert-level grouping is fixed."""
+    topk = 8
+    topk_ids = torch.stack(
+        [torch.randperm(num_experts, device="cuda")[:topk] for _ in range(m)]
+    ).to(torch.int32)
+    expert_map = None
+    if use_expert_map:
+        expert_map = torch.full((num_experts,), -1, device="cuda", dtype=torch.int32)
+        expert_map[::2] = torch.arange(
+            num_experts // 2, device="cuda", dtype=torch.int32
+        )
+
+    actual_sorted_ids, actual_expert_ids, actual_num_tokens = moe_align_block_size(
+        topk_ids=topk_ids,
+        block_size=block_size,
+        num_experts=num_experts,
+        expert_map=expert_map,
+        ignore_invalid_experts=use_expert_map,
+    )
+    golden_sorted_ids, golden_expert_ids, golden_num_tokens = (
+        torch_moe_align_block_size(
+            topk_ids=topk_ids,
+            block_size=block_size,
+            num_experts=num_experts,
+            expert_map=expert_map,
+        )
+    )
+
+    assert torch.equal(actual_num_tokens, golden_num_tokens)
+    assert torch.equal(actual_expert_ids, golden_expert_ids)
+    if m * topk <= 512:
+        assert torch.equal(actual_sorted_ids, golden_sorted_ids)
+    else:
+        _verify_expert_level_sorting(
+            actual_sorted_ids,
+            golden_sorted_ids,
+            actual_expert_ids,
+            block_size,
+            actual_num_tokens.item(),
+            m * topk,
+        )
+
+
 def test_moe_align_block_size_deterministic():
     m, topk, num_experts, block_size = 128, 2, 32, 64
 

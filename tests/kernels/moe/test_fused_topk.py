@@ -207,6 +207,50 @@ def test_fused_topk_nan_inf_clamp(
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
 )
+@pytest.mark.parametrize("num_tokens", [1, 7, 64, 256])
+@pytest.mark.parametrize("num_experts", [64, 128, 256])
+@pytest.mark.parametrize("renormalize", [True, False])
+@pytest.mark.parametrize("scoring_func", ["softmax", "sigmoid"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_fused_topk_small_batch_matches_large_batch(
+    num_tokens: int,
+    num_experts: int,
+    renormalize: bool,
+    scoring_func: str,
+    dtype: torch.dtype,
+):
+    """Up to 256 rows topk_softmax/topk_sigmoid rank all experts per row
+    instead of running k argmax rounds; rows must match the large-batch kernel
+    bit for bit, including ties (broken by lower index) and NaN rows."""
+    torch.manual_seed(0)
+    large_tokens = 300
+    gating_output = torch.randint(-3, 4, (large_tokens, num_experts), device="cuda").to(
+        dtype
+    )
+    gating_output[::2] = torch.randn(
+        (large_tokens // 2, num_experts), dtype=dtype, device="cuda"
+    )
+    gating_output[3::7] = float("nan")
+    hidden_states = torch.empty((large_tokens, 1), dtype=dtype, device="cuda")
+
+    large_weights, large_ids, _ = fused_topk(
+        hidden_states, gating_output, 8, renormalize, scoring_func=scoring_func
+    )
+    small_weights, small_ids, _ = fused_topk(
+        hidden_states[:num_tokens],
+        gating_output[:num_tokens],
+        8,
+        renormalize,
+        scoring_func=scoring_func,
+    )
+
+    assert torch.equal(small_weights, large_weights[:num_tokens])
+    assert torch.equal(small_ids, large_ids[:num_tokens])
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
 @pytest.mark.parametrize("num_experts", [6, 8, 16])
 @pytest.mark.parametrize("topk", [3, 4])
 @pytest.mark.parametrize("scoring_func", ["softmax", "sigmoid"])

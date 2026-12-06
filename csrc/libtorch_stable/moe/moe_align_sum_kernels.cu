@@ -11,6 +11,7 @@
 #include "../../cuda_compat.h"
 #include "libtorch_stable/core/math.hpp"
 #include "libtorch_stable/dispatch_utils.h"
+#include "libtorch_stable/quantization/vectorization.cuh"
 #include "libtorch_stable/torch_utils.h"
 
 #define CEILDIV(x, y) (((x) + (y) - 1) / (y))
@@ -349,19 +350,188 @@ __global__ void count_and_sort_expert_tokens_kernel(
       max_num_tokens_padded, nullptr, 0, topk_num, has_expert_map);
 }
 
+// Single-CTA align and sort for few tokens and more than 64 experts, one
+// thread per slot of topk_ids. The rank of a slot within its expert comes from
+// a per-expert bitmap of slots, so tokens are ascending within each expert.
+// Launched with PDL; global memory is only touched after griddepcontrol.wait.
+template <typename scalar_t, int THREADS>
+__global__ void moe_align_block_size_small_batch_kernel(
+    const scalar_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids, int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad,
+    int32_t* __restrict__ expert_map, int32_t num_experts, int32_t block_size,
+    int32_t numel, int32_t max_num_tokens_padded, bool has_expert_map) {
+  extern __shared__ uint32_t slot_bits[];
+  __shared__ int32_t cumsum[THREADS];
+  using BlockScan = cub::BlockScan<int32_t, THREADS>;
+  __shared__ typename BlockScan::TempStorage temp_storage;
+
+  const int tid = threadIdx.x;
+  const int words = CEILDIV(numel, 32);
+  for (int i = tid; i < num_experts * words; i += blockDim.x) {
+    slot_bits[i] = 0;
+  }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;");
+#endif
+  for (int i = tid; i < max_num_tokens_padded; i += blockDim.x) {
+    sorted_token_ids[i] = numel;
+  }
+  int32_t expert_id = -1;
+  if (tid < numel) {
+    expert_id = topk_ids[tid];
+    if (expert_id >= num_experts) {
+      expert_id = -1;
+    } else if (has_expert_map) {
+      expert_id = expert_map[expert_id];
+    }
+  }
+  __syncthreads();
+
+  if (expert_id != -1) {
+    atomicOr(&slot_bits[tid / 32 * num_experts + expert_id], 1u << (tid % 32));
+  }
+  __syncthreads();
+
+  int expert_count = 0;
+  if (tid < num_experts) {
+    for (int w = 0; w < words; ++w) {
+      expert_count += __popc(slot_bits[w * num_experts + tid]);
+    }
+    expert_count = CEILDIV(expert_count, block_size) * block_size;
+  }
+  int cumsum_val;
+  BlockScan(temp_storage).ExclusiveSum(expert_count, cumsum_val);
+  if (tid <= num_experts) {
+    cumsum[tid] = cumsum_val;
+  }
+  if (tid == num_experts) {
+    *total_tokens_post_pad = cumsum_val;
+  }
+  __syncthreads();
+
+  if (tid < num_experts) {
+    for (int i = cumsum[tid]; i < cumsum[tid + 1]; i += block_size) {
+      expert_ids[i / block_size] = tid;
+    }
+  }
+  const int max_num_m_blocks = CEILDIV(max_num_tokens_padded, block_size);
+  for (int i = cumsum[num_experts] / block_size + tid; i < max_num_m_blocks;
+       i += blockDim.x) {
+    expert_ids[i] = -1;
+  }
+
+  if (expert_id != -1) {
+    const uint32_t* bits = slot_bits + expert_id;
+    int rank = __popc(bits[tid / 32 * num_experts] & ((1u << (tid % 32)) - 1));
+    for (int w = 0; w < tid / 32; ++w) {
+      rank += __popc(bits[w * num_experts]);
+    }
+    sorted_token_ids[cumsum[expert_id] + rank] = tid;
+  }
+}
+
+// Reduce the topk expert outputs per token (summed in fp32). The output is
+// dense [num_tokens, d]; the input is addressed by its strides so non-
+// contiguous inputs work without a copy. A 16B-vectorized path is used when
+// the hidden dim is contiguous (innermost stride 1) and aligned; otherwise a
+// scalar kernel reads via arbitrary strides. topk is a compile-time constant
+// for common values and runtime otherwise.
+
+// Elements per 16-byte vector (8 for bf16/fp16, 4 for fp32).
+template <typename scalar_t>
+constexpr int MOE_SUM_VEC = 16 / sizeof(scalar_t);
+
 template <typename scalar_t, int TOPK>
-__global__ void moe_sum_kernel(
-    scalar_t* __restrict__ out,          // [..., d]
-    const scalar_t* __restrict__ input,  // [..., topk, d]
-    const int d) {
-  const int64_t token_idx = blockIdx.x;
-  for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
-    scalar_t x = 0.0;
+__global__ void moe_sum_vec_kernel(
+    scalar_t* __restrict__ out,          // [num_tokens, d], contiguous
+    const scalar_t* __restrict__ input,  // [num_tokens, topk, d], d contiguous
+    const int64_t num_tokens, const int d, const int64_t stride_token,
+    const int64_t stride_topk) {
+  using vec_t = vllm::vec_n_t<scalar_t, MOE_SUM_VEC<scalar_t>>;  // 16-byte pack
+  constexpr int VEC = MOE_SUM_VEC<scalar_t>;
+  const int64_t n_vec = d / VEC;
+  const int64_t total = num_tokens * n_vec;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;");
+#endif
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total;
+       i += (int64_t)gridDim.x * blockDim.x) {
+    const int64_t token = i / n_vec;
+    const int64_t v = i % n_vec;
+    const scalar_t* in_tok = input + token * stride_token + v * VEC;
+
+    float acc[VEC];
+#pragma unroll
+    for (int j = 0; j < VEC; ++j) acc[j] = 0.f;
+
 #pragma unroll
     for (int k = 0; k < TOPK; ++k) {
-      x += VLLM_LDG(&input[token_idx * TOPK * d + k * d + idx]);
+      vec_t packed = *reinterpret_cast<const vec_t*>(in_tok + k * stride_topk);
+#pragma unroll
+      for (int j = 0; j < VEC; ++j) acc[j] += static_cast<float>(packed.val[j]);
     }
-    out[token_idx * d + idx] = x;
+
+    vec_t outp;
+#pragma unroll
+    for (int j = 0; j < VEC; ++j) outp.val[j] = static_cast<scalar_t>(acc[j]);
+    *reinterpret_cast<vec_t*>(out + token * d + v * VEC) = outp;
+  }
+}
+
+// Runtime-topk variant of the above.
+template <typename scalar_t>
+__global__ void moe_sum_vec_dynamic_kernel(
+    scalar_t* __restrict__ out,          // [num_tokens, d], contiguous
+    const scalar_t* __restrict__ input,  // [num_tokens, topk, d], d contiguous
+    const int64_t num_tokens, const int d, const int topk,
+    const int64_t stride_token, const int64_t stride_topk) {
+  using vec_t = vllm::vec_n_t<scalar_t, MOE_SUM_VEC<scalar_t>>;
+  constexpr int VEC = MOE_SUM_VEC<scalar_t>;
+  const int64_t n_vec = d / VEC;
+  const int64_t total = num_tokens * n_vec;
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total;
+       i += (int64_t)gridDim.x * blockDim.x) {
+    const int64_t token = i / n_vec;
+    const int64_t v = i % n_vec;
+    const scalar_t* in_tok = input + token * stride_token + v * VEC;
+
+    float acc[VEC];
+#pragma unroll
+    for (int j = 0; j < VEC; ++j) acc[j] = 0.f;
+
+    for (int k = 0; k < topk; ++k) {
+      vec_t packed = *reinterpret_cast<const vec_t*>(in_tok + k * stride_topk);
+#pragma unroll
+      for (int j = 0; j < VEC; ++j) acc[j] += static_cast<float>(packed.val[j]);
+    }
+
+    vec_t outp;
+#pragma unroll
+    for (int j = 0; j < VEC; ++j) outp.val[j] = static_cast<scalar_t>(acc[j]);
+    *reinterpret_cast<vec_t*>(out + token * d + v * VEC) = outp;
+  }
+}
+
+// Stride-aware scalar fallback: handles unaligned/non-vectorizable hidden dims
+// (including a non-contiguous hidden stride) via per-element strided reads.
+template <typename scalar_t>
+__global__ void moe_sum_scalar_kernel(
+    scalar_t* __restrict__ out,          // [num_tokens, d], contiguous
+    const scalar_t* __restrict__ input,  // [num_tokens, topk, d]
+    const int d, const int topk, const int64_t stride_token,
+    const int64_t stride_topk, const int64_t stride_hidden) {
+  const int64_t token_idx = blockIdx.x;
+  const scalar_t* in_tok = input + token_idx * stride_token;
+  for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
+    float x = 0.f;
+    for (int k = 0; k < topk; ++k) {
+      x += static_cast<float>(
+          VLLM_LDG(&in_tok[k * stride_topk + idx * stride_hidden]));
+    }
+    out[token_idx * d + idx] = static_cast<scalar_t>(x);
   }
 }
 
@@ -549,6 +719,37 @@ void moe_align_block_size(
               reinterpret_cast<int32_t*>(expert_map.mutable_data_ptr()),
               num_experts, block_size, topk_ids.numel(),
               sorted_token_ids.size(0), topk_ids.size(1), has_expert_map);
+#ifndef USE_ROCM
+        } else if (topk_ids.numel() <= 512 && num_experts < 512) {
+          const bool small = std::max(topk_ids.numel(), num_experts + 1) <= 256;
+          auto kernel =
+              small
+                  ? vllm::moe::moe_align_block_size_small_batch_kernel<scalar_t,
+                                                                       256>
+                  : vllm::moe::moe_align_block_size_small_batch_kernel<scalar_t,
+                                                                       512>;
+          cudaLaunchConfig_t config = {};
+          config.gridDim = 1;
+          config.blockDim = small ? 256 : 512;
+          config.dynamicSmemBytes =
+              num_experts * CEILDIV(topk_ids.numel(), 32) * sizeof(uint32_t);
+          config.stream = stream;
+          cudaLaunchAttribute attrs[1];
+          attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+          attrs[0].val.programmaticStreamSerializationAllowed = 1;
+          config.numAttrs = 1;
+          config.attrs = attrs;
+          cudaLaunchKernelEx(
+              &config, kernel,
+              reinterpret_cast<const scalar_t*>(topk_ids.const_data_ptr()),
+              reinterpret_cast<int32_t*>(sorted_token_ids.mutable_data_ptr()),
+              reinterpret_cast<int32_t*>(experts_ids.mutable_data_ptr()),
+              reinterpret_cast<int32_t*>(
+                  num_tokens_post_pad.mutable_data_ptr()),
+              reinterpret_cast<int32_t*>(expert_map.mutable_data_ptr()),
+              num_experts, block_size, topk_ids.numel(),
+              sorted_token_ids.size(0), has_expert_map);
+#endif
         } else {
           torch::stable::Tensor cumsum_buffer = torch::stable::new_empty(
               topk_ids, {num_experts + 1}, torch::headeronly::ScalarType::Int);
@@ -626,52 +827,102 @@ void batched_moe_align_block_size(int64_t max_tokens_per_batch,
 void moe_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidden_size]
              torch::stable::Tensor& output)  // [num_tokens, hidden_size]
 {
-  const int hidden_size = input.size(-1);
-  const auto num_tokens = output.numel() / hidden_size;
-  const int topk = input.size(1);
+  // Output is dense and written in place, so it must be contiguous. The input
+  // is read by its strides (no copy); only the hidden dim needs to be
+  // contiguous to take the vectorized path.
+  STD_TORCH_CHECK(output.is_contiguous(),
+                  "moe_sum expects a contiguous output");
 
-  dim3 grid(num_tokens);
-  dim3 block(std::min(hidden_size, 1024));
+  const int hidden_size = input.size(-1);
+  const int64_t num_tokens = output.numel() / hidden_size;
+  const int topk = input.size(1);
+  const int64_t stride_token = input.stride(0);
+  const int64_t stride_topk = input.stride(1);
+  const int64_t stride_hidden = input.stride(2);
+
   const torch::stable::accelerator::DeviceGuard device_guard(
       output.get_device_index());
   const cudaStream_t stream =
       get_current_cuda_stream(output.get_device_index());
 
-  switch (topk) {
-    case 2:
-      VLLM_STABLE_DISPATCH_FLOATING_TYPES(
-          input.scalar_type(), "moe_sum_kernel", [&] {
-            vllm::moe::moe_sum_kernel<scalar_t, 2><<<grid, block, 0, stream>>>(
-                reinterpret_cast<scalar_t*>(output.mutable_data_ptr()),
-                reinterpret_cast<const scalar_t*>(input.const_data_ptr()),
-                hidden_size);
-          });
-      break;
+#ifndef USE_ROCM
+  // PDL: moe_sum_vec_kernel waits for the previous kernel before reading.
+  #define LAUNCH_MOE_SUM_VEC(TOPK)                                         \
+    {                                                                      \
+      cudaLaunchConfig_t config = {};                                      \
+      config.gridDim = grid;                                               \
+      config.blockDim = dim3(block);                                       \
+      config.stream = stream;                                              \
+      cudaLaunchAttribute attrs[1];                                        \
+      attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;    \
+      attrs[0].val.programmaticStreamSerializationAllowed = 1;             \
+      config.numAttrs = 1;                                                 \
+      config.attrs = attrs;                                                \
+      cudaLaunchKernelEx(                                                  \
+          &config, vllm::moe::moe_sum_vec_kernel<scalar_t, TOPK>, out_ptr, \
+          in_ptr, num_tokens, hidden_size, stride_token, stride_topk);     \
+    }
+#else
+  #define LAUNCH_MOE_SUM_VEC(TOPK)                                      \
+    vllm::moe::moe_sum_vec_kernel<scalar_t, TOPK>                       \
+        <<<grid, dim3(block), 0, stream>>>(out_ptr, in_ptr, num_tokens, \
+                                           hidden_size, stride_token,   \
+                                           stride_topk)
+#endif
 
-    case 3:
-      VLLM_STABLE_DISPATCH_FLOATING_TYPES(
-          input.scalar_type(), "moe_sum_kernel", [&] {
-            vllm::moe::moe_sum_kernel<scalar_t, 3><<<grid, block, 0, stream>>>(
-                reinterpret_cast<scalar_t*>(output.mutable_data_ptr()),
-                reinterpret_cast<const scalar_t*>(input.const_data_ptr()),
-                hidden_size);
-          });
-      break;
+  VLLM_STABLE_DISPATCH_FLOATING_TYPES(input.scalar_type(), "moe_sum", [&] {
+    constexpr int VEC = vllm::moe::MOE_SUM_VEC<scalar_t>;
+    constexpr int WIDTH = VEC * sizeof(scalar_t);  // 16 bytes
+    auto* out_ptr = reinterpret_cast<scalar_t*>(output.mutable_data_ptr());
+    auto* in_ptr = reinterpret_cast<const scalar_t*>(input.const_data_ptr());
 
-    case 4:
-      VLLM_STABLE_DISPATCH_FLOATING_TYPES(
-          input.scalar_type(), "moe_sum_kernel", [&] {
-            vllm::moe::moe_sum_kernel<scalar_t, 4><<<grid, block, 0, stream>>>(
-                reinterpret_cast<scalar_t*>(output.mutable_data_ptr()),
-                reinterpret_cast<const scalar_t*>(input.const_data_ptr()),
-                hidden_size);
-          });
-      break;
-
-    default:
-      torch::stable::sum_out(output, input, std::array<int64_t, 1>{1});
-      break;
-  }
+    // Vectorize along hidden only when it is contiguous (innermost stride 1),
+    // a whole number of vectors, and every row offset stays 16B-aligned.
+    const bool can_vec = (stride_hidden == 1) && (hidden_size % VEC == 0) &&
+                         (stride_token % VEC == 0) &&
+                         (stride_topk % VEC == 0) &&
+                         (reinterpret_cast<uintptr_t>(in_ptr) % WIDTH == 0) &&
+                         (reinterpret_cast<uintptr_t>(out_ptr) % WIDTH == 0);
+    if (can_vec) {
+      const int64_t n_vec = hidden_size / VEC;
+      const int64_t total = num_tokens * n_vec;
+      const int block = 256;
+      const dim3 grid(std::min<int64_t>((total + block - 1) / block, 65535));
+      switch (topk) {
+        case 1:
+          LAUNCH_MOE_SUM_VEC(1);
+          break;
+        case 2:
+          LAUNCH_MOE_SUM_VEC(2);
+          break;
+        case 4:
+          LAUNCH_MOE_SUM_VEC(4);
+          break;
+        case 6:
+          LAUNCH_MOE_SUM_VEC(6);
+          break;
+        case 8:
+          LAUNCH_MOE_SUM_VEC(8);
+          break;
+        case 9:
+          LAUNCH_MOE_SUM_VEC(9);
+          break;
+        default:
+          vllm::moe::moe_sum_vec_dynamic_kernel<scalar_t>
+              <<<grid, dim3(block), 0, stream>>>(out_ptr, in_ptr, num_tokens,
+                                                 hidden_size, topk,
+                                                 stride_token, stride_topk);
+          break;
+      }
+    } else {
+      dim3 grid(num_tokens);
+      dim3 block(std::min(hidden_size, 1024));
+      vllm::moe::moe_sum_scalar_kernel<scalar_t><<<grid, block, 0, stream>>>(
+          out_ptr, in_ptr, hidden_size, topk, stride_token, stride_topk,
+          stride_hidden);
+    }
+  });
+#undef LAUNCH_MOE_SUM_VEC
 }
 
 void moe_lora_align_block_size(

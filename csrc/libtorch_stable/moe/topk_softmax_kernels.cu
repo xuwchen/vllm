@@ -617,6 +617,144 @@ void topkGatingLauncherHelper(const InputType* input, const bool* finished, floa
 }
 
 #ifndef USE_ROCM
+// Small-batch variant of topkGating: one CTA per row, one thread per expert.
+// The softmax uses the same thread layout and reduction order as topkGating,
+// and the k sequential argmax rounds become a rank of every expert against
+// the row, ordered by (value desc, index asc) like the argmax tie-break.
+template <int NUM_EXPERTS, typename IndType, typename InputType, ScoringFunc SF>
+__launch_bounds__(NUM_EXPERTS) __global__
+    void topkGatingRank(const InputType* input, float* output, const int num_rows, IndType* indices,
+        int* source_rows, const int k, const bool renormalize)
+{
+    static constexpr int BYTES_PER_LDG = MIN(16, sizeof(InputType) * NUM_EXPERTS);
+    using Constants = detail::TopkConstants<NUM_EXPERTS, BYTES_PER_LDG, WARP_SIZE, InputType>;
+    static constexpr int ELTS_PER_LDG = Constants::ELTS_PER_LDG;
+    static constexpr int VPT = Constants::VPT;
+    static constexpr int THREADS_PER_ROW = Constants::THREADS_PER_ROW;
+    static constexpr int LDG_PER_THREAD = VPT / ELTS_PER_LDG;
+
+    __shared__ float probs[NUM_EXPERTS];
+    __shared__ float sel_val[NUM_EXPERTS];
+    __shared__ int sel_idx[NUM_EXPERTS];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;");
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    if (tid < WARP_SIZE) {
+        const int group_idx = tid % THREADS_PER_ROW;
+        using VecType = AlignedArray<InputType, ELTS_PER_LDG>;
+        const VecType* read_ptr = reinterpret_cast<const VecType*>(input + row * NUM_EXPERTS) + group_idx;
+        float row_chunk[VPT];
+#pragma unroll
+        for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
+            const VecType vec = read_ptr[ii * THREADS_PER_ROW];
+#pragma unroll
+            for (int jj = 0; jj < ELTS_PER_LDG; ++jj) {
+                row_chunk[ii * ELTS_PER_LDG + jj] = toFloat(vec.data[jj]);
+            }
+        }
+
+        if constexpr (SF == SCORING_SOFTMAX) {
+            float thread_max = row_chunk[0];
+#pragma unroll
+            for (int ii = 1; ii < VPT; ++ii) {
+                thread_max = max(thread_max, row_chunk[ii]);
+            }
+#pragma unroll
+            for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+                thread_max = max(thread_max, VLLM_SHFL_XOR_SYNC_WIDTH(thread_max, mask, THREADS_PER_ROW));
+            }
+            float row_sum = 0;
+#pragma unroll
+            for (int ii = 0; ii < VPT; ++ii) {
+                row_chunk[ii] = expf(row_chunk[ii] - thread_max);
+                row_sum += row_chunk[ii];
+            }
+#pragma unroll
+            for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+                row_sum += VLLM_SHFL_XOR_SYNC_WIDTH(row_sum, mask, THREADS_PER_ROW);
+            }
+            const float reciprocal_row_sum = 1.f / row_sum;
+#pragma unroll
+            for (int ii = 0; ii < VPT; ++ii) {
+                row_chunk[ii] = row_chunk[ii] * reciprocal_row_sum;
+            }
+        } else if constexpr (SF == SCORING_SIGMOID) {
+#pragma unroll
+            for (int ii = 0; ii < VPT; ++ii) {
+                row_chunk[ii] = 1.0f / (1.0f + __expf(-row_chunk[ii]));
+            }
+        }
+
+        if (tid < THREADS_PER_ROW) {
+#pragma unroll
+            for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
+#pragma unroll
+                for (int jj = 0; jj < ELTS_PER_LDG; ++jj) {
+                    const float val = row_chunk[ii * ELTS_PER_LDG + jj];
+                    probs[(ii * THREADS_PER_ROW + tid) * ELTS_PER_LDG + jj] =
+                        (isnan(val) || isinf(val)) ? 0.f : val;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const float val = probs[tid];
+    int rank = 0;
+#pragma unroll
+    for (int j = 0; j < NUM_EXPERTS; ++j) {
+        const float other = probs[j];
+        rank += other > val || (other == val && j < tid);
+    }
+    if (rank < k) {
+        sel_val[rank] = val;
+        sel_idx[rank] = tid;
+    }
+    __syncthreads();
+
+    if (tid < k) {
+        float selected = sel_val[tid];
+        if (renormalize) {
+            float selected_sum = 0.f;
+            for (int i = 0; i < k; ++i) {
+                selected_sum += sel_val[i];
+            }
+            selected = selected / (selected_sum > 0.f ? selected_sum : 1.f);
+        }
+        const int idx = k * row + tid;
+        output[idx] = selected;
+        indices[idx] = sel_idx[tid];
+        source_rows[idx] = tid * num_rows + row;
+    }
+}
+
+// Up to this many rows the rank is faster than the k dependent argmax rounds
+// of topkGating, which leave most SMs idle.
+static constexpr int TOPK_RANK_MAX_ROWS = 256;
+
+  #define LAUNCH_TOPK_RANK(NUM_EXPERTS)                                       \
+    {                                                                         \
+        cudaLaunchConfig_t config = {};                                       \
+        config.gridDim = num_tokens;                                          \
+        config.blockDim = NUM_EXPERTS;                                        \
+        config.stream = stream;                                               \
+        cudaLaunchAttribute attrs[1];                                         \
+        attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;     \
+        attrs[0].val.programmaticStreamSerializationAllowed = 1;              \
+        config.numAttrs = 1;                                                  \
+        config.attrs = attrs;                                                 \
+        cudaLaunchKernelEx(&config,                                           \
+            topkGatingRank<NUM_EXPERTS, IndType, InputType, SF>,              \
+            gating_output, topk_weights, num_tokens, topk_indices,            \
+            token_expert_indices, topk, renormalize);                         \
+    }
+#endif
+
+#ifndef USE_ROCM
   #define LAUNCH_TOPK(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                   \
     static_assert(WARP_SIZE == 32,                                            \
                   "Unsupported warp size. Only 32 is supported for CUDA");    \
@@ -665,6 +803,19 @@ void topkGatingKernelLauncher(
     // elements can be loaded by a warp
     static constexpr int BYTES_PER_LDG_MULTIPLE_64 =
     (std::is_same_v<InputType, __nv_bfloat16> || std::is_same_v<InputType, __half>) ? 4 : 8;
+    if (bias == nullptr && num_tokens <= TOPK_RANK_MAX_ROWS) {
+        switch (num_experts) {
+            case 64:
+                LAUNCH_TOPK_RANK(64);
+                return;
+            case 128:
+                LAUNCH_TOPK_RANK(128);
+                return;
+            case 256:
+                LAUNCH_TOPK_RANK(256);
+                return;
+        }
+    }
 #endif
     switch (num_experts) {
         case 1:
