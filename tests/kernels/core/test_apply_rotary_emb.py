@@ -201,3 +201,27 @@ def test_rotary_embedding_dispatch(
     - forward_cuda/forward methods should call ApplyRotaryEmb.forward()
     """
     run_dispatch_test(test_case, device)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("enable_fp32_compute", [False, True])
+def test_neox_forward_static_matches_halves(dtype, enable_fp32_compute):
+    """The neox path rotates the whole head with a roll; in eager mode it must
+    give the same bits as rotating the two halves and concatenating them."""
+    from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+
+    torch.manual_seed(0)
+    x = torch.randn(7, 4, 128, dtype=dtype)
+    cos = torch.randn(7, 64, dtype=dtype)
+    sin = torch.randn(7, 64, dtype=dtype)
+
+    out = ApplyRotaryEmb.forward_static(
+        x, cos, sin, is_neox_style=True, enable_fp32_compute=enable_fp32_compute
+    )
+
+    xr = x.float() if enable_fp32_compute else x
+    c = cos.unsqueeze(-2).to(xr.dtype)
+    s = sin.unsqueeze(-2).to(xr.dtype)
+    x1, x2 = torch.chunk(xr, 2, dim=-1)
+    ref = torch.cat((x1 * c - x2 * s, x2 * c + x1 * s), dim=-1).to(dtype)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)

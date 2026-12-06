@@ -129,6 +129,39 @@ def test_mrope(
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="Skipping CUDA/ROCm only tests."
 )
+@pytest.mark.parametrize("mrope_interleaved", [False, True])
+def test_mrope_precomputed_cos_sin(default_vllm_config, mrope_interleaved: bool):
+    """cos/sin computed once per forward and passed to each layer give the same
+    q/k as computing them in the layer."""
+    rope = get_rope(
+        head_size=128,
+        max_position=8192,
+        is_neox_style=True,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 1000000,
+            "mrope_section": [24, 20, 20],
+            "mrope_interleaved": mrope_interleaved,
+        },
+        dtype=torch.bfloat16,
+    ).to(device=device)
+    positions, query, key = generate_test_data(
+        37, 32, 4, 128, 8192, torch.bfloat16, device
+    )
+    cos_sin = rope.compute_cos_sin(positions, query)
+
+    expected = rope.forward_native(positions, query.clone(), key.clone())
+    actual = rope.forward_native(positions, query.clone(), key.clone(), cos_sin=cos_sin)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    expected = rope.forward_cuda(positions, query.clone(), key.clone())
+    actual = rope.forward_cuda(positions, query.clone(), key.clone(), cos_sin=cos_sin)
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1.6e-2)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skipping CUDA/ROCm only tests."
+)
 @pytest.mark.parametrize(
     "model_info, model_name",
     [

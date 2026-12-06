@@ -167,17 +167,17 @@ class ApplyRotaryEmb(CustomOp):
         sin = sin.unsqueeze(-2).to(x.dtype)
 
         if is_neox_style:
-            x1, x2 = torch.chunk(x, 2, dim=-1)
+            # Rotating the whole head instead of concatenating the two halves
+            # lets Inductor fuse this into a preceding per-head reduction such
+            # as the q/k RMSNorm.
+            cos = torch.cat((cos, cos), dim=-1)
+            sin = torch.cat((-sin, sin), dim=-1)
+            output = x * cos + torch.roll(x, x.shape[-1] // 2, dims=-1) * sin
         else:
             x1 = x[..., ::2]
             x2 = x[..., 1::2]
-
-        o1 = x1 * cos - x2 * sin
-        o2 = x2 * cos + x1 * sin
-
-        if is_neox_style:
-            output = torch.cat((o1, o2), dim=-1)
-        else:
+            o1 = x1 * cos - x2 * sin
+            o2 = x2 * cos + x1 * sin
             output = torch.stack((o1, o2), dim=-1).flatten(-2)
 
         if enable_fp32_compute:

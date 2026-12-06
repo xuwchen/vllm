@@ -1141,6 +1141,9 @@ class Qwen3MoeLLMModel(Qwen3MoeModel):
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
+        # Gather the M-RoPE cos/sin once rather than in every layer.
+        rotary_emb = self.layers[self.start_layer].self_attn.rotary_emb
+        cos_sin = rotary_emb.compute_cos_sin(positions, hidden_states)
         for layer_idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer]
         ):
@@ -1150,6 +1153,7 @@ class Qwen3MoeLLMModel(Qwen3MoeModel):
                 positions,
                 hidden_states,
                 residual,
+                cos_sin,
             )
 
             if deepstack_input_embeds is not None and layer_idx in range(

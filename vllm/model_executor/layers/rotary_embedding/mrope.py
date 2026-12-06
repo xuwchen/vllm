@@ -260,28 +260,17 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
             return super()._compute_cos_sin_cache()
         return YaRNScalingRotaryEmbedding._compute_cos_sin_cache(self)
 
-    def forward_native(
-        self,
-        positions: torch.Tensor,
-        query: torch.Tensor,
-        key: torch.Tensor | None = None,
-        offsets: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """PyTorch-native implementation equivalent to forward().
+    def compute_cos_sin(
+        self, positions: torch.Tensor, query: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-token cos and sin for `positions`, with the M-RoPE sections
+        already selected, in the dtype of `query`.
 
-        Args:
-            positions:
-                [num_tokens,] (text only) or
-                [3, num_tokens] (T/H/W positions with multimodal inputs)
-            query: [num_tokens, num_heads * head_size]
-            key: [num_tokens, num_kv_heads * head_size]
+        A model can compute these once per forward and pass them to every
+        layer as `cos_sin`: compiled models split the graph at each attention
+        layer, so the per-layer computations are not deduplicated.
         """
-        assert positions.ndim == 1 or positions.ndim == 2
-        assert key is not None
-
-        cos_sin_cache = self._match_cos_sin_cache_dtype(query)
-        num_tokens = positions.shape[-1]
-        cos_sin = cos_sin_cache[positions]
+        cos_sin = self._match_cos_sin_cache_dtype(query)[positions]
         cos, sin = cos_sin.chunk(2, dim=-1)
         if positions.ndim == 2:
             assert self.mrope_section
@@ -297,6 +286,31 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
                     [m[i] for i, m in enumerate(sin.split(self.mrope_section, dim=-1))],
                     dim=-1,
                 )
+        return cos, sin
+
+    def forward_native(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        offsets: torch.Tensor | None = None,
+        cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """PyTorch-native implementation equivalent to forward().
+
+        Args:
+            positions:
+                [num_tokens,] (text only) or
+                [3, num_tokens] (T/H/W positions with multimodal inputs)
+            query: [num_tokens, num_heads * head_size]
+            key: [num_tokens, num_kv_heads * head_size]
+            cos_sin: Optional result of `compute_cos_sin(positions, query)`.
+        """
+        assert positions.ndim == 1 or positions.ndim == 2
+        assert key is not None
+
+        num_tokens = positions.shape[-1]
+        cos, sin = cos_sin or self.compute_cos_sin(positions, query)
 
         query_shape = query.shape
         query = query.view(num_tokens, -1, self.head_size)
@@ -327,18 +341,19 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         query: torch.Tensor,
         key: torch.Tensor | None = None,
         offsets: torch.Tensor | None = None,
+        cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         assert positions.ndim == 1 or positions.ndim == 2
         assert key is not None
 
-        cos_sin_cache = self._match_cos_sin_cache_dtype(query)
         num_tokens = positions.shape[-1]
-        cos_sin = cos_sin_cache[positions]
-        cos, sin = cos_sin.chunk(2, dim=-1)
         query_shape = query.shape
         key_shape = key.shape
-        if positions.ndim == 2:
+        # Precomputed cos/sin have the sections selected: plain RoPE applies.
+        if positions.ndim == 2 and cos_sin is None:
             assert self.mrope_section
+            cos_sin_cache = self._match_cos_sin_cache_dtype(query)
+            cos, sin = cos_sin_cache[positions].chunk(2, dim=-1)
 
             q, k = triton_mrope(
                 query,
@@ -353,6 +368,7 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
 
             return q.reshape(query_shape), k.reshape(key_shape)
 
+        cos, sin = cos_sin or self.compute_cos_sin(positions, query)
         query = query.view(num_tokens, -1, self.head_size)
         query_rot = query[..., : self.rotary_dim]
         query_pass = query[..., self.rotary_dim :]
@@ -380,8 +396,9 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         query: torch.Tensor,
         key: torch.Tensor | None = None,
         offsets: torch.Tensor | None = None,
+        cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        return self.forward_native(positions, query, key, offsets)
+        return self.forward_native(positions, query, key, offsets, cos_sin)
 
     @staticmethod
     def get_next_input_positions(
