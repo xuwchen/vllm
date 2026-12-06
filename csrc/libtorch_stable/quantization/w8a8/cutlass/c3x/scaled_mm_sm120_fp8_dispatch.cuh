@@ -89,6 +89,22 @@ struct sm120_fp8_config_default {
                             KernelSchedule, EpilogueSchedule>;
 };
 
+// The default config with half the tile along N: less work per CTA, so the
+// last round of CTAs wastes less when the tile count is not a multiple of the
+// SM count.
+template <typename InType, typename OutType,
+          template <typename, typename, typename> typename Epilogue>
+struct sm120_fp8_config_N64 {
+  static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
+  using KernelSchedule = cutlass::gemm::collective::KernelScheduleAuto;
+  using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
+  using TileShape = Shape<_128, _64, _128>;
+  using ClusterShape = Shape<_1, _1, _1>;
+  using Cutlass3xGemm =
+      cutlass_3x_gemm_sm120<InType, OutType, Epilogue, TileShape, ClusterShape,
+                            KernelSchedule, EpilogueSchedule>;
+};
+
 template <typename InType, typename OutType,
           template <typename, typename, typename> typename Epilogue>
 struct sm120_fp8_config_M64 {
@@ -169,6 +185,23 @@ inline void cutlass_gemm_sm120_fp8_dispatch(torch::stable::Tensor& out,
     using Cutlass3xGemmM64 =
         typename sm120_fp8_config_M64<InType, OutType, Epilogue>::Cutlass3xGemm;
     return cutlass_gemm_caller<Cutlass3xGemmM64>(
+        out, a, b, std::forward<EpilogueArgs>(args)...);
+  }
+
+  // The 128-row configs run one CTA per SM at a time, so the GEMM takes
+  // ceil(tiles / SMs) rounds of CTAs. A 64-column tile takes ~0.57x as long as
+  // a 128-column one; use it when it does not cost too many extra rounds.
+  int const sm_count =
+      cutlass::KernelHardwareInfo::query_device_multiprocessor_count();
+  int const m_tiles = (M + 127) / 128;
+  int const n = b.size(1);
+  int const rounds_n128 =
+      (m_tiles * ((n + 127) / 128) + sm_count - 1) / sm_count;
+  int const rounds_n64 = (m_tiles * ((n + 63) / 64) + sm_count - 1) / sm_count;
+  if (5 * rounds_n64 < 8 * rounds_n128) {
+    using Cutlass3xGemmN64 =
+        typename sm120_fp8_config_N64<InType, OutType, Epilogue>::Cutlass3xGemm;
+    return cutlass_gemm_caller<Cutlass3xGemmN64>(
         out, a, b, std::forward<EpilogueArgs>(args)...);
   }
 

@@ -139,6 +139,10 @@ __global__ void dynamic_per_token_scaled_fp8_quant_kernel_strided(
     fp8_type* __restrict__ out, float* __restrict__ scale,
     const scalar_t* __restrict__ input, const float* __restrict__ scale_ub,
     int hidden_size, int64_t in_row_stride, int64_t out_row_stride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;");
+#endif
   const int64_t token_idx = blockIdx.x;
   const int tid = threadIdx.x;
 
@@ -408,15 +412,34 @@ void dynamic_per_token_scaled_fp8_quant(
         VLLM_STABLE_DISPATCH_FP8_TYPES(
             out.scalar_type(),
             "dynamic_per_token_scaled_fp8_quant_kernel_fp8_type", [&] {
-              vllm::dynamic_per_token_scaled_fp8_quant_kernel_strided<scalar_t,
-                                                                      fp8_t>
-                  <<<grid, block, 0, stream>>>(
-                      out.mutable_data_ptr<fp8_t>(),
-                      scales.mutable_data_ptr<float>(),
-                      input.const_data_ptr<scalar_t>(),
-                      scale_ub.has_value() ? scale_ub->const_data_ptr<float>()
-                                           : nullptr,
-                      hidden_size, in_row_stride, out_row_stride);
+              auto kernel =
+                  vllm::dynamic_per_token_scaled_fp8_quant_kernel_strided<
+                      scalar_t, fp8_t>;
+              const float* scale_ub_ptr =
+                  scale_ub.has_value() ? scale_ub->const_data_ptr<float>()
+                                       : nullptr;
+#ifndef USE_ROCM
+              // PDL: the kernel waits for the previous kernel before reading.
+              cudaLaunchConfig_t config = {};
+              config.gridDim = grid;
+              config.blockDim = block;
+              config.stream = stream;
+              cudaLaunchAttribute attrs[1];
+              attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+              attrs[0].val.programmaticStreamSerializationAllowed = 1;
+              config.numAttrs = 1;
+              config.attrs = attrs;
+              cudaLaunchKernelEx(&config, kernel, out.mutable_data_ptr<fp8_t>(),
+                                 scales.mutable_data_ptr<float>(),
+                                 input.const_data_ptr<scalar_t>(), scale_ub_ptr,
+                                 hidden_size, in_row_stride, out_row_stride);
+#else
+              kernel<<<grid, block, 0, stream>>>(
+                  out.mutable_data_ptr<fp8_t>(),
+                  scales.mutable_data_ptr<float>(),
+                  input.const_data_ptr<scalar_t>(), scale_ub_ptr, hidden_size,
+                  in_row_stride, out_row_stride);
+#endif
             });
       });
 }
