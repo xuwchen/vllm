@@ -88,6 +88,10 @@ from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
 
+# Smoothing factor for the running average of the gap between request
+# arrivals used by prefill merging.
+_PREFILL_MERGE_EWMA_ALPHA = 0.1
+
 HANDSHAKE_TIMEOUT_MINS = 5
 
 _R = TypeVar("_R")  # Return type for collective_rpc
@@ -472,9 +476,56 @@ class EngineCore:
         self._iteration_index += 1
 
     def _should_throttle_prefills(self) -> bool:
-        """Whether to defer new prefills this step (DP prefill balancing).
-        Overridden by the DP engine core; never throttles otherwise."""
-        return False
+        """Whether to defer new prefills this step.
+
+        The DP engine core overrides this for DP prefill balancing. Outside
+        DP it implements optional prefill merging (VLLM_PREFILL_MERGE_*):
+        new requests are held until enough of them are waiting, or the
+        oldest one has waited long enough, so that their prefills share one
+        engine step. The scheduler only honors the deferral while some
+        request is decoding, so an idle engine still admits a new request
+        immediately.
+        """
+        min_reqs = envs.VLLM_PREFILL_MERGE_MIN_REQS
+        max_wait_s = envs.VLLM_PREFILL_MERGE_MAX_WAIT_MS / 1000.0
+        if min_reqs < 2 or max_wait_s <= 0:
+            return False
+        waiting = getattr(self.scheduler, "waiting", None)
+        skipped = getattr(self.scheduler, "skipped_waiting", None)
+        queues = [q for q in (waiting, skipped) if q]
+        if not queues:
+            return False
+
+        # Track the average gap between arrivals. Every request is seen here
+        # at least once before it is scheduled.
+        last_seen = getattr(self, "_prefill_merge_last_arrival", None)
+        gap_ewma = getattr(self, "_prefill_merge_gap_ewma", None)
+        new_arrivals = sorted(
+            r.arrival_time
+            for q in queues
+            for r in q
+            if last_seen is None or r.arrival_time > last_seen
+        )
+        for arrival in new_arrivals:
+            if last_seen is not None:
+                gap = arrival - last_seen
+                gap_ewma = (
+                    gap
+                    if gap_ewma is None
+                    else gap_ewma + _PREFILL_MERGE_EWMA_ALPHA * (gap - gap_ewma)
+                )
+            last_seen = arrival
+        self._prefill_merge_last_arrival = last_seen
+        self._prefill_merge_gap_ewma = gap_ewma
+
+        if sum(len(q) for q in queues) >= min_reqs:
+            return False
+        if envs.VLLM_PREFILL_MERGE_ADAPTIVE and (
+            gap_ewma is None or gap_ewma > max_wait_s
+        ):
+            return False
+        oldest = min(q.peek_request().arrival_time for q in queues)
+        return time.time() - oldest < max_wait_s
 
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.

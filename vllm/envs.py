@@ -178,6 +178,9 @@ if TYPE_CHECKING:
     VLLM_USE_DEEP_GEMM: bool = True
     VLLM_MOE_USE_DEEP_GEMM: bool = True
     VLLM_MOE_ROUTER_GEMV_MAX_TOKENS: int = 0
+    VLLM_PREFILL_MERGE_MIN_REQS: int = 0
+    VLLM_PREFILL_MERGE_MAX_WAIT_MS: float = 0.0
+    VLLM_PREFILL_MERGE_ADAPTIVE: bool = True
     VLLM_USE_DEEP_GEMM_E8M0: bool = True
     VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES: bool = True
     VLLM_DEEP_GEMM_WARMUP: Literal[
@@ -1441,6 +1444,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of cuBLAS when num_tokens <= this value. 0 disables it.
     "VLLM_MOE_ROUTER_GEMV_MAX_TOKENS": lambda: int(
         os.getenv("VLLM_MOE_ROUTER_GEMV_MAX_TOKENS", "0")
+    ),
+    # Prefill merging (single engine). While other requests are decoding, hold
+    # new requests until at least MIN_REQS are waiting or the oldest one has
+    # waited MAX_WAIT_MS, so that their prefills share one engine step.
+    # Disabled unless MIN_REQS >= 2 and MAX_WAIT_MS > 0.
+    "VLLM_PREFILL_MERGE_MIN_REQS": lambda: int(
+        os.getenv("VLLM_PREFILL_MERGE_MIN_REQS", "0")
+    ),
+    "VLLM_PREFILL_MERGE_MAX_WAIT_MS": lambda: float(
+        os.getenv("VLLM_PREFILL_MERGE_MAX_WAIT_MS", "0")
+    ),
+    # Only hold requests while the recent average gap between arrivals is
+    # below MAX_WAIT_MS, i.e. while another request is likely to arrive within
+    # the wait budget. At low load nothing is held.
+    "VLLM_PREFILL_MERGE_ADAPTIVE": lambda: bool(
+        int(os.getenv("VLLM_PREFILL_MERGE_ADAPTIVE", "1"))
     ),
     # Whether to use E8M0 scaling when DeepGEMM is used on Blackwell GPUs.
     "VLLM_USE_DEEP_GEMM_E8M0": lambda: bool(
