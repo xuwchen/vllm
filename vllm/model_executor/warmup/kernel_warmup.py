@@ -57,6 +57,10 @@ def kernel_warmup(worker: "Worker"):
         if isinstance(module, MoERunner):
             module.warmup_router_gemv()
 
+    from vllm.model_executor.kernels.linear.scaled_mm import triton_ll_sm12x
+
+    triton_ll_sm12x.warmup()
+
     # Run next so input-prep kernels JIT against pristine runner state.
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
