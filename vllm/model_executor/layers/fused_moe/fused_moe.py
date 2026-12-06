@@ -1262,7 +1262,9 @@ def get_default_config(
             block_m = 16
         elif M <= 96:
             block_m = 32
-        elif M <= 512:
+        elif M <= 512 or M * topk <= 128 * E:
+            # A 128-row tile only pays off once the average expert gets more
+            # than 128 rows; below that it is mostly padding.
             block_m = 64
         else:
             block_m = 128

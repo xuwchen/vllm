@@ -36,6 +36,7 @@ from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
     batched_fused_marlin_moe,
     fused_marlin_moe,
 )
+from vllm.model_executor.layers.fused_moe.fused_moe import get_default_config
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     marlin_permute_bias,
 )
@@ -440,6 +441,17 @@ def test_fused_moe_int64_overflow(workspace_init):
             topk=topk,
             global_num_experts=e,
         )
+
+
+@pytest.mark.parametrize("m", [513, 1024, 2048, 2049, 8192])
+def test_default_config_block_m_follows_rows_per_expert(m):
+    """128-row tiles are only used once the average expert gets more than 128
+    rows: from 513 tokens with 8 experts and top-2, but only past 2048 tokens with
+    128 experts and top-8, where they would otherwise be mostly padding."""
+    assert get_default_config(m, 8, 7168, 4096, 2, "fp8_w8a8")["BLOCK_SIZE_M"] == 128
+    expected = 128 if m > 2048 else 64
+    config = get_default_config(m, 128, 768, 2048, 8, "fp8_w8a8")
+    assert config["BLOCK_SIZE_M"] == expected
 
 
 @pytest.mark.parametrize("m,n,k", FUSED_MOE_MNK_FACTORS_SMALL_M)
