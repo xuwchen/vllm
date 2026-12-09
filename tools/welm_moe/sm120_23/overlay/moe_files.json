@@ -1,0 +1,201 @@
+{
+  "files": {
+    "expert_frequency.json": {
+      "measured_sha256": "c081bc8a3a85906831eec77fcaa11fff5f30e01eca5223c72665861013a976e4",
+      "base_sha256": null
+    },
+    "expert_ordering.py": {
+      "measured_sha256": "569f7425e40b4d8e612e2d5702847a4d40cdb9382b410403ea96a33a530c4e03",
+      "base_sha256": null
+    },
+    "vllm/envs.py": {
+      "measured_sha256": "742e88351919b0eb5ad1b1212ad014b3b887e6282e2244835227f3618e360ac2",
+      "base_sha256": "22663ddbd947d79627bbfa74c11042f157ca2df32a039acbdd38046f3945ec3d"
+    },
+    "vllm/model_executor/layers/fused_moe/experts/conditional_hint.so": {
+      "measured_sha256": "6c868df487649bd208f20178b89ccbdd5a659f205f71c5455be3d00e21d9d546",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/conditional_slots.json": {
+      "measured_sha256": "0aec044d1b845b6cd4197d34ad553827968169d9de36ca743d872cdf51ee0fa6",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/decode8_gate_scale_layout.py": {
+      "measured_sha256": "efa325678d5e5f3fd2366385174cc3ba71ac69c3623d5b662851e0d4001e05c8",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/decode_w2_channel_other.so": {
+      "measured_sha256": "2e4f97060130063de04d4ac80c6cfa583972e819452cae64b6c283c32b3853bb",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/decode_w2_channel_seven.so": {
+      "measured_sha256": "5482bd5befee3035e54ef381ecc51d3fe4aea6ad5e9aec50fe1b19c6aeab4458",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/down_channel_layout.py": {
+      "measured_sha256": "f57fbee2b39df473b42a54cca384bf0ef5b55f69cbf5d6b3b19f49c65c940f83",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/down_channel_scale.so": {
+      "measured_sha256": "07acc2055c41e59f3e08dff4f7104a691e50a9ba0b98067acb67681604221fc9",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/four_w2_lane_cached_r96.so": {
+      "measured_sha256": "df8fe580cb42097a5ad1bc0bdd2d6f3b52cb244838162a1b14842a84066db651",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/gate_scale_bf16_t768_v1.so": {
+      "measured_sha256": "207eb4fcc953420313138bbe202e0f6a707d8907b056ce3fa89dbb134cae03ad",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/hint_full.so": {
+      "measured_sha256": "ef634668c22ab607c3db8dd5b40744727c64f55788f72ae764aedbbecb3e2a81",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/large_w2_scales.so": {
+      "measured_sha256": "115dd087a343ea9a14903e92be19b8b4bef8b9180e4b87b65bd5d82718fdaffe",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/measured_decode4_gate.so": {
+      "measured_sha256": "f759edeecbe65a559437cf96f9d00b5f5a2e8ba74b8bd82155f03df59e82d461",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/measured_register_gate.so": {
+      "measured_sha256": "966169e406a9b14e6223dc0839cf41f48b9fd43b7983c01e2ac26775ba4bbd3f",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/narrow_prefill.so": {
+      "measured_sha256": "5adf4e54b418e17d57b6b19198c9c85181b51432f1a5e3ad4c7eff274c3f6e96",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/next_gate_runtime.py": {
+      "measured_sha256": "3786028e8b4cce04feb4ad2a5c5c3096e46c54bc90e0a555140f2c9034390ac6",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/partial_gate.so": {
+      "measured_sha256": "57b9ed0932483483d5b2eea387deaa2150bb79dba064059bbdf75e3c3f42652a",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/partial_runtime.py": {
+      "measured_sha256": "1ccab0a0f628af054e4c3209dcb9296eee5ac157ba7c3deb62f120fcab4f5d23",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/partial_scale_row2.so": {
+      "measured_sha256": "3248c9535dd06ebc401bc0532939a3700f726019b0f7adb4f4209bf8d4a8be9b",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/partial_sum.so": {
+      "measured_sha256": "89703001aec0f0bb18d74f3ef029780d95fba78ac206be043e62ed407828b1e9",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/plain4_scale.so": {
+      "measured_sha256": "27738d633d5896b245b55adc481275864cdbaa55fd93fa44030217a4e603e8c2",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/prefill_channel_scale.so": {
+      "measured_sha256": "2d42f8fc0aece3d6f7549a9cfc83d287f45effc0d60fedb1070d89611b4290cd",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/shared_decode.py": {
+      "measured_sha256": "0f307343067fdeb062866806a906636ddb3a5119a313a9104ea081b799692c21",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/triton_moe.py": {
+      "measured_sha256": "b2b17e1e4666b3680c05d29659eb121f2d21e8a4cd3bfe2e8940dac295168f67",
+      "base_sha256": "af5a2ad38967ee265dff97ce6e059dc5b89a208b9c67738ea41a638d6b6a75d3"
+    },
+    "vllm/model_executor/layers/fused_moe/experts/vertical_down.so": {
+      "measured_sha256": "265d7222ffb647421632acffec072c28d0e11abb4266ac2c22dcdd20a71d021c",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/vertical_runtime.py": {
+      "measured_sha256": "07d51b9d97270c54e3dbe6d72411414fa4e1a6c1a9bbf6d9559cc3d12231bf08",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/vertical_valid.so": {
+      "measured_sha256": "3cdce492338166300d45ac44e0921bad5740da3ee602a248aeccedb556953082",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/vmm.so": {
+      "measured_sha256": "2d5cba3bcf0ca1c5497571c06f9326702ac22ca9ae6771167cd0bb99650c74de",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/warp_sum.so": {
+      "measured_sha256": "e65a2a2342eb951b2a5be6b59817a118a7b5cdda878cbd6274d0280f94860cfa",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/experts/welm_direct.py": {
+      "measured_sha256": "e8b4d834a547c4a08451470afc74cbc38e5180e90f9d2fe0fcee82cec0cb0255",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/fused_moe.py": {
+      "measured_sha256": "551f5f3cca6526ea5acc0c005bc17ec7c9de03c732b67ec4d248d53651906790",
+      "base_sha256": "57a3f7efc9624f5c437908892ed5109a81ba0dbf45e1c6ac8a1438a23131f207"
+    },
+    "vllm/model_executor/layers/fused_moe/fused_sum.py": {
+      "measured_sha256": "6b7733e29361681cc2cd914c8d6edf2c513fe256c9c44abc5adf77a2cdfe0a81",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/layer.py": {
+      "measured_sha256": "3b0ee09ec490e4130955c26ab0847d278ad4a24c918857b483c4242e8696c848",
+      "base_sha256": "c0610b61c199f6d77cf0ee0a939fa1dc85e9ac157803df3cfd9df762dc6ce617"
+    },
+    "vllm/model_executor/layers/fused_moe/prefill_customer.py": {
+      "measured_sha256": "90f5e9c3a57354a85c40c945beb806f2f2aa98fd2534f984dc2f17ed9d4d8d58",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/prefill_pointwise.py": {
+      "measured_sha256": "651edc52a0390d2a340f0a767b47b70fca523cf94385b74dde5f60071db2b36a",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/prefill_pointwise_kernels.so": {
+      "measured_sha256": "ee7722198a3b3852f70abaf6d7dfec000a5d9d6c90bb091891354b5c55908393",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/prepare_finalize/no_dp_ep.py": {
+      "measured_sha256": "9964df560a2da2c203a0e262032a4ed34426c159084c75ae3cbb1928590cf48b",
+      "base_sha256": "80d185e8d519da8ff7266fe37554640465672f54426f1bebd0131d62f4f67ec3"
+    },
+    "vllm/model_executor/layers/fused_moe/route_quant.py": {
+      "measured_sha256": "3eaadc8a2ea4e822de92e999c14ea24cd7e9a9e893b251a5a286c28504f85249",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/router/customer_warp_route.py": {
+      "measured_sha256": "680deddbd1e0c908deb7730590eb8773edffc7a1fec6232b07efa2b63ac064ea",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/router/fused_topk_router.py": {
+      "measured_sha256": "cbe7ddca65b773ac044fceca9930e66291ee9938d32600978485871a87c1078c",
+      "base_sha256": "89ba2bd9ffd6e24ac7c44aa81cd41a98a1a1322389d1a9934bfa4400850bb4e2"
+    },
+    "vllm/model_executor/layers/fused_moe/router/mapped_route.so": {
+      "measured_sha256": "2d8e9376e1bacf852a11cca68532ee4c5dc09344d0962e7c5fcc39cf80ad3875",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/router/warp_route.so": {
+      "measured_sha256": "f3d5f5bc7643ee1591cdff474696df226bbe0987a4e96f9f889207ffe42e1200",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/fused_moe/runner/moe_runner.py": {
+      "measured_sha256": "d11a841e24f46a14884d36334b83387370cd8232679d8569a6a06eb3a6918eb2",
+      "base_sha256": "81fa37b5ada56efbee4acd20e7c2a092cd3b9b4f1e8f2a66976a9b8719f9c096"
+    },
+    "vllm/model_executor/layers/fused_moe/sample_row_count.py": {
+      "measured_sha256": "484016a0bb992ef07d1a8cf9560901b1ad373b1cadeeccc351d822c55fb744ed",
+      "base_sha256": null
+    },
+    "vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w8a8_fp8.py": {
+      "measured_sha256": "0352b345b19b282b1ebdd999a875cc04d066589c6faf7b9c293214cd082fab61",
+      "base_sha256": "90f5f5c6345ceadb6d5fd589b5d7319e34b9d33cc4745a98db6cfc944107b5ca"
+    },
+    "vllm/v1/engine/core.py": {
+      "measured_sha256": "27b23827a86fd488f1f7cc9a2722fe76d284087ca7cfefef5a30c5e74f21bc71",
+      "base_sha256": "17d155a1140df5085762d2478191d348fdc5da7ff6f941998712530d96813edf"
+    },
+    "vllm/v1/worker/gpu_model_runner.py": {
+      "measured_sha256": "b33b43e510630e66f5a7b654143406204b2d1625f4ecc8c0f08ae1cc620e402a",
+      "base_sha256": "d2b8ec101122749e1a2610383d2ab74c5a21605e9d7995eb68192bc769986694"
+    }
+  },
+  "base_only": []
+}

@@ -1,0 +1,176 @@
+{
+  "conditional_hint": {
+    "source": "cuda/common/partial_sum.cu",
+    "flags": [
+      "-DMOE_DOWN_READ_MODE=2",
+      "--maxrregcount=48",
+      "-DMOE_NEXT_GATE=1",
+      "-DMOE_LATE_HINT",
+      "-DMOE_CONDITIONAL_HINT",
+      "-DMOE_SINGLE_ROW_PREDICTOR",
+      "-DMOE_SECOND_GATE=4",
+      "-DMOE_INPUT_RUNNERS_UP",
+      "-DWELM_RELEASE_MASK_INDEX32"
+    ]
+  },
+  "decode_w2_channel_other": {
+    "source": "cuda/decode_w2_channel_other/other_lane_cached_r68.cu",
+    "flags": [
+      "-DMOE_PAIRED_DOWN_LAYOUT",
+      "--maxrregcount=68",
+      "-DDOWN8_TILES=1",
+      "-DDOWN8_WARPS=4",
+      "-DTAIL_OP=\".cg\""
+    ]
+  },
+  "decode_w2_channel_seven": {
+    "source": "cuda/decode_w2_channel_seven/seven_lane_cached_r80.cu",
+    "flags": [
+      "-DMOE_PAIRED_DOWN_LAYOUT",
+      "--maxrregcount=80",
+      "-DDOWN8_TILES=1",
+      "-DDOWN8_WARPS=4",
+      "-DTAIL_OP=\".cg\"",
+      "-DPAIR_OP=\".cg\"",
+      "-DPLANE_OP=\".L1::evict_last\"",
+      "-DDOWN8_GRID_WIDTH=32",
+      "-DDOWN8_GRID_ROWS=8",
+      "-DDOWN8_GRID_SMEM=8192"
+    ]
+  },
+  "down_channel_scale": {
+    "source": "cuda/down_channel_scale/down.cu",
+    "flags": [
+      "-DMOE_PAIRED_DOWN_LAYOUT"
+    ]
+  },
+  "four_w2_lane_cached_r96": {
+    "source": "cuda/four_w2_lane_cached_r96/four_lane_cached_r96.cu",
+    "flags": [
+      "-DMOE_PAIRED_DOWN_LAYOUT",
+      "--maxrregcount=96",
+      "-DDOWN8_TILES=1",
+      "-DDOWN8_WARPS=2",
+      "-DDOWN_GRAPH_ROWS=4"
+    ]
+  },
+  "gate_scale_bf16_t768_v1": {
+    "source": "cuda/gate_scale_bf16_t768_v1/entry.cu",
+    "flags": [
+      "-DTOKEN_GROUP=8",
+      "-DHOT_SLOTS=16"
+    ]
+  },
+  "hint_full": {
+    "source": "cuda/common/partial_sum.cu",
+    "flags": [
+      "-DMOE_DOWN_READ_MODE=2",
+      "--maxrregcount=48",
+      "-DMOE_NEXT_GATE=1",
+      "-DMOE_LATE_HINT",
+      "-DWELM_RELEASE_MASK_INDEX32"
+    ]
+  },
+  "large_w2_scales": {
+    "source": "cuda/large_w2_scales/large.cu",
+    "flags": [
+      "-DMOE_PAIRED_DOWN_LAYOUT"
+    ]
+  },
+  "mapped_route": {
+    "source": "cuda/common/warp_route.cu",
+    "flags": []
+  },
+  "measured_decode4_gate": {
+    "source": "cuda/measured_decode4_gate/gate.cu",
+    "flags": [
+      "-DTOKEN_GROUP=4",
+      "-DHOT_SLOTS=8",
+      "-DFOUR_SINGLETON_COLD",
+      "-DWIDTH=48",
+      "-DROUTES=2",
+      "-DY_TILE_FIRST=1",
+      "-DRANK_FIRST=1",
+      "-DROTATE=0"
+    ]
+  },
+  "measured_register_gate": {
+    "source": "cuda/common/order_register_prefill.cu",
+    "flags": [
+      "-DMOE_PAIRED_DOWN_LAYOUT",
+      "-DWELM_RELEASE_MASK_INDEX32"
+    ]
+  },
+  "narrow_prefill": {
+    "source": "cuda/common/panel_projection_entry.cu",
+    "flags": [
+      "-DMOE_PAIRED_DOWN_LAYOUT",
+      "-DWELM_RELEASE_MASK_INDEX32"
+    ]
+  },
+  "partial_gate": {
+    "source": "cuda/common/decode_gate_entry.cu",
+    "flags": [
+      "-DPARTIAL_MAX",
+      "-DWELM_RELEASE_INDEX32"
+    ]
+  },
+  "partial_scale_row2": {
+    "source": "cuda/partial_scale_row2/decode_gate_entry.cu",
+    "flags": [
+      "-DPARTIAL_MAX"
+    ]
+  },
+  "partial_sum": {
+    "source": "cuda/common/partial_sum.cu",
+    "flags": [
+      "-DMOE_DOWN_READ_MODE=2",
+      "--maxrregcount=48",
+      "-DWELM_RELEASE_MASK_INDEX32"
+    ]
+  },
+  "plain4_scale": {
+    "source": "cuda/plain4_scale/decode_gate_entry.cu",
+    "flags": []
+  },
+  "prefill_channel_scale": {
+    "source": "cuda/prefill_channel_scale/gate.cu",
+    "flags": [
+      "-DMOE_PAIRED_DOWN_LAYOUT"
+    ]
+  },
+  "prefill_pointwise_kernels": {
+    "source": "cuda/common/prefill_pointwise.cu",
+    "flags": []
+  },
+  "vertical_down": {
+    "source": "cuda/common/vertical_down.cu",
+    "flags": [
+      "-DMOE_PAIRED_DOWN_LAYOUT",
+      "-DWELM_RELEASE_MASK_INDEX32"
+    ]
+  },
+  "vertical_valid": {
+    "source": "cuda/common/decode_gate_entry.cu",
+    "flags": [
+      "-DWELM_RELEASE_INDEX32"
+    ]
+  },
+  "vmm": {
+    "source": "cuda/common/vmm.cu",
+    "flags": [
+      "-lcuda"
+    ]
+  },
+  "warp_route": {
+    "source": "cuda/warp_route/warp_route.cu",
+    "flags": []
+  },
+  "warp_sum": {
+    "source": "cuda/common/warp_sum.cu",
+    "flags": [
+      "-DMOE_PAIRED_DOWN_LAYOUT",
+      "-DWELM_RELEASE_MASK_INDEX32"
+    ]
+  }
+}
